@@ -6,6 +6,19 @@ __pycache__/
 # C extensions
 *.so
 
+# =============================================================================
+# OS & IDE files
+# =============================================================================
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
 # Distribution / packaging
 .Python
 build/
