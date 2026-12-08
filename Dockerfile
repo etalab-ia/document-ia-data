@@ -2,27 +2,29 @@
 
 FROM python:3.12-slim AS builder
 
-ENV PIP_NO_CACHE_DIR=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+COPY --from=ghcr.io/astral-sh/uv:0.13.6 /uv /bin/uv
+
+ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
     PYTHONDONTWRITEBYTECODE=1 \
     DBT_SEND_ANONYMOUS_USAGE_STATS=false
 
-RUN python -m venv /opt/venv
+WORKDIR /build
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project --no-cache
+
 ENV PATH="/opt/venv/bin:$PATH"
 
-COPY requirements-runtime.txt /tmp/requirements-runtime.txt
-RUN pip install --no-cache-dir -r /tmp/requirements-runtime.txt
-
-WORKDIR /build
 COPY dbt_project.yml profiles.yml packages.yml package-lock.yml ./
 RUN DBT_PROFILES_DIR=/build dbt deps --project-dir /build
 
-# Remove packaging tools from the virtual environment and lock read-only permissions
-RUN /opt/venv/bin/python -m pip uninstall -y pip setuptools wheel \
-    && rm -rf /opt/venv/bin/pip* \
-              /opt/venv/lib/python3.12/site-packages/pip* \
-              /opt/venv/lib/python3.12/site-packages/setuptools* \
-              /opt/venv/lib/python3.12/site-packages/wheel* \
+# Defensive purge of packaging tools if pulled transitively, and lock read-only permissions
+RUN rm -rf /opt/venv/bin/pip* \
+           /opt/venv/lib/python3.12/site-packages/pip* \
+           /opt/venv/lib/python3.12/site-packages/setuptools* \
+           /opt/venv/lib/python3.12/site-packages/wheel* \
     && chmod -R a+rX,a-w /opt/venv /build/dbt_packages
 
 

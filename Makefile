@@ -1,16 +1,14 @@
-VENV := .venv
-DBT := $(VENV)/bin/dbt
+UV := uv
+DBT := $(UV) run dbt
 
-.PHONY: help install deps db-up db-down debug build run test lint docs clean
+.PHONY: help install deps debug build run test lint lint-py test-py docs clean
 
 help:
 	@grep -E '^[a-z-]+:.*?##' $(MAKEFILE_LIST) | sed 's/:.*##/\t/'
 
-install: ## Crée le virtualenv et installe dbt
-	python3 -m venv $(VENV)
-	$(VENV)/bin/pip install --upgrade pip
-	$(VENV)/bin/pip install -r requirements.txt
-	$(DBT) deps
+install: ## Synchronise l'environnement uv et installe les packages dbt
+	$(UV) sync --frozen
+	$(UV) run --no-sync dbt deps
 
 deps: ## Installe les packages dbt déclarés dans packages.yml
 	$(DBT) deps
@@ -24,11 +22,17 @@ build: ## Exécute seeds, modèles, snapshots et tests
 run: ## Exécute les modèles
 	$(DBT) run
 
-test: ## Exécute les tests
+test: ## Exécute les tests dbt
 	$(DBT) test
 
 lint: ## Lint les modèles SQL avec sqlfluff
-	$(VENV)/bin/sqlfluff lint models/
+	$(UV) run sqlfluff lint models/
+
+lint-py: ## Lint les scripts et tests Python avec ruff
+	$(UV) run ruff check scripts/ tests_py/
+
+test-py: ## Exécute les tests unitaires Python avec pytest
+	$(UV) run pytest tests_py/
 
 docs: ## Génère et sert la documentation
 	$(DBT) docs generate
