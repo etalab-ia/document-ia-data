@@ -4,8 +4,8 @@ unit_tests:
   - name: test_analytics_daily_executions_aggregation
     description: >
       Vérifie l'agrégation journalière (execution_date, execution_count,
-      total_duration_seconds), y compris pour les exécutions sans organisation
-      (organization_id null).
+      total_duration_seconds), y compris le regroupement de plusieurs exécutions
+      sans organisation (organization_id null).
     model: analytics_daily_executions
     given:
       - input: ref('core_executions')
@@ -37,6 +37,15 @@ unit_tests:
             ended_at: "2026-01-10 16:00:15+00"
             status: "Failed"
             duration_seconds: 15
+          - env: "sandbox"
+            execution_id: "exec-orphan-2"
+            workflow_id: "wf-c"
+            organization_id: null
+            organization_name: null
+            started_at: "2026-01-10 17:00:00+00"
+            ended_at: "2026-01-10 17:00:25+00"
+            status: "Failed"
+            duration_seconds: 25
     expect:
       rows:
         - execution_date: "2026-01-10"
@@ -53,5 +62,5 @@ unit_tests:
           organization_id: null
           organization_name: null
           status: "Failed"
-          execution_count: 1
-          total_duration_seconds: 15
+          execution_count: 2
+          total_duration_seconds: 40
