@@ -10,7 +10,7 @@ mêmes schémas dbt.
 
 ## Prérequis
 
-- Python 3.12 (utilisé en CI et dans l'image Docker)
+- [uv](https://docs.astral.sh/uv/) (Python 3.12 géré via `.python-version`, aligné CI & Docker)
 - `make`
 - Accès au tunnel SSH / port-forward Kubernetes vers la base `docia_analytics`
 - Identifiants du rôle Postgres `dbt` (mot de passe hors git)
@@ -19,18 +19,19 @@ mêmes schémas dbt.
 ## Installation
 
 ```bash
-make install          # virtualenv .venv + dépendances + packages dbt (dbt_utils)
+make install          # uv sync --frozen (.venv) + packages dbt (dbt_utils)
 cp .env.example .env  # variables de connexion (chargées automatiquement par dbt)
 ```
 
 Renseigner dans `.env` le nom de la base (`docia_analytics`), le rôle (`dbt`), le
 mot de passe et le port local du tunnel.
 
-`make install` suffit : les cibles `make` appellent `.venv/bin/dbt` sans activer
-le virtualenv. Pour utiliser `dbt` / `sqlfluff` / `pytest` / `ruff` directement :
+`make install` suffit : les cibles `make` passent par `uv run` sans activer
+manuellement le virtualenv. Pour lancer `dbt` / `sqlfluff` / `pytest` / `ruff`
+directement :
 
 ```bash
-source .venv/bin/activate
+uv run dbt --version
 ```
 
 ## Configuration
@@ -80,14 +81,14 @@ templater dbt (voir [`.sqlfluff`](.sqlfluff) ; `macros/` et `scripts/` sont
 ignorés). Corriger automatiquement :
 
 ```bash
-sqlfluff fix models/
+uv run sqlfluff fix models/
 ```
 
 Lint et tests unitaires Python (`scripts/run_dbt.py`) :
 
 ```bash
-ruff check scripts/ tests_py/
-pytest tests_py/
+make lint-py          # uv run ruff check scripts/ tests_py/
+make test-py          # uv run pytest tests_py/
 ```
 
 En cible `dev`, les modèles incrémentaux `stg_*_event_store` ne chargent que
@@ -105,7 +106,8 @@ Un `--full-refresh` ignore le watermark incrémental (la fenêtre de lookback
 ## Exécution Docker locale (image durcie `docia-dbt`)
 
 L'image de production est construite en multi-stage `python:3.12-slim`
-(`linux/amd64`), sans `git` ni `pip`, exécutée en UID `10001:10001` avec un
+(`linux/amd64`, dépendances verrouillées via `uv`), sans `git`, `pip` ni `uv` en
+runtime, exécutée en UID `10001:10001` avec un
 système de fichiers racine en lecture seule (`--read-only`) et `/tmp` inscriptible.
 Détails d'architecture runtime, sécurité et pipeline CD :
 [docs/DOCKER_RUNTIME_AND_CD.md](docs/DOCKER_RUNTIME_AND_CD.md).
@@ -211,8 +213,8 @@ pendant la période de transition (voir [scripts/sql/README.md](scripts/sql/READ
 | --- | --- |
 | `Dockerfile` | Image durcie multi-stage `python:3.12-slim` (`linux/amd64`, UID `10001`, RO rootfs) |
 | `.dockerignore` | Exclusions du contexte Docker (secrets, git, artefacts locaux, docs, tests) |
-| `requirements-runtime.txt` | Dépendances runtime minimales (`dbt-core`, `dbt-postgres`) |
-| `requirements.txt` | Dépendances dev & CI (`-r requirements-runtime.txt`, `sqlfluff`, `pytest`, `ruff`) |
+| `pyproject.toml` / `uv.lock` | Dépendances runtime (`dbt-core`, `dbt-postgres`) et groupes dev/CI (`python-dev`, `dev`) verrouillés via `uv` |
+| `.python-version` | Version Python cible (`3.12`) |
 | `dbt_project.yml` | Configuration du projet et des couches de modèles |
 | `profiles.yml` | Connexions `dev` et `prod`, pilotées par variables d'environnement |
 | `packages.yml` / `package-lock.yml` | Packages dbt verrouillés (`dbt_utils`) |
@@ -234,8 +236,8 @@ pendant la période de transition (voir [scripts/sql/README.md](scripts/sql/READ
 
 - **CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) : déclenchée sur
   chaque pull request et push sur `main`. Exécute :
-  1. `ruff check scripts/ tests_py/` et `pytest tests_py/`
-  2. Postgres 16 éphémère : `dbt deps`, `dbt debug`, `sqlfluff lint models/`, seed des schémas `data_*`, `dbt source freshness`, `dbt build --fail-fast`
+  1. `uv sync --frozen --only-group python-dev` → `ruff check scripts/ tests_py/` et `pytest tests_py/`
+  2. `uv sync --frozen` + Postgres 16 éphémère : `dbt deps`, `dbt debug`, `sqlfluff lint models/`, seed des schémas `data_*`, `dbt source freshness`, `dbt build --fail-fast`
   3. Build Docker `linux/amd64` + smoke test durci `--read-only` (sans push).
 - **CD** ([`.github/workflows/cd.yml`](.github/workflows/cd.yml)) : déclenchée sur
   publication de release GitHub ou `workflow_dispatch` (tag SemVer strict, `:latest`
