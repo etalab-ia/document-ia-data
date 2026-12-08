@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Hardened entrypoint for the docia-dbt Kubernetes CronJob.
 
 Prepares writable directories under /tmp (for readOnlyRootFilesystem pods),
@@ -13,6 +12,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -23,11 +23,65 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import IO, Any, TypedDict
 
 LOKI_PUSH_SUFFIX = "/loki/api/v1/push"
 LOKI_TIMEOUT_SECONDS = 10.0
 TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+DBT_TARGET_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+
+
+class RunResultsSummary(TypedDict):
+    """Safe summary extracted from dbt run_results.json."""
+
+    pass_count: int
+    warn_count: int
+    error_count: int
+    skip_count: int
+    failed_nodes: list[str]
+
+
+class FreshnessSummary(TypedDict):
+    """Safe summary extracted from dbt sources.json."""
+
+    sources_file_present: bool
+    pass_count: int
+    warn_count: int
+    error_count: int
+    runtime_error_count: int
+    stale_sources: list[str]
+    runtime_error_sources: list[str]
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject HTTP redirects on Loki POST requests to prevent TLS downgrade or SSRF."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: http.client.HTTPMessage,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Redirect not allowed ({msg})",
+            headers,
+            fp,
+        )
+
+
+def _build_https_opener() -> urllib.request.OpenerDirector:
+    """Build a restricted urllib opener supporting only HTTPS without redirects."""
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.HTTPSHandler())
+    opener.add_handler(_NoRedirectHandler())
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    return opener
 
 
 @dataclass(frozen=True)
@@ -51,6 +105,8 @@ class RunConfig:
     def from_env(cls, env: dict[str, str] | None = None) -> RunConfig:
         source = os.environ if env is None else env
         dbt_target = source.get("DBT_TARGET", "prod").strip() or "prod"
+        if not DBT_TARGET_PATTERN.fullmatch(dbt_target):
+            raise ValueError("DBT_TARGET must match ^[A-Za-z0-9][A-Za-z0-9_-]*$")
         freshness_raw = source.get("DBT_FRESHNESS_CHECK_ENABLED", "true").strip().lower()
         freshness_enabled = freshness_raw in TRUTHY_VALUES
         loki_enabled_raw = source.get("LOKI_LOGGING_ENABLED", "false").strip().lower()
@@ -81,11 +137,20 @@ class RunConfig:
 def validate_and_normalize_loki_url(raw_url: str) -> str:
     """Validate that Loki URL uses HTTPS and normalize the push endpoint path."""
     cleaned = raw_url.strip()
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError("LOKI_URL must not contain whitespace or control characters")
+
     parsed = urllib.parse.urlparse(cleaned)
     if parsed.scheme != "https" or not parsed.hostname:
         raise ValueError("LOKI_URL must be a valid https:// URL")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ValueError("LOKI_URL must not embed credentials")
+    if parsed.query or parsed.fragment:
+        raise ValueError("LOKI_URL must not contain query parameters or fragments")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("LOKI_URL contains an invalid port") from exc
 
     path = parsed.path.rstrip("/")
     if not path:
@@ -135,8 +200,9 @@ def push_to_loki(
         headers["Authorization"] = f"Bearer {config.loki_bearer_token}"
 
     request = urllib.request.Request(endpoint, data=data, headers=headers, method="POST")
+    opener = _build_https_opener()
     try:
-        with urllib.request.urlopen(request, timeout=config.loki_timeout_seconds) as response:
+        with opener.open(request, timeout=config.loki_timeout_seconds) as response:
             return 200 <= response.status < 300
     except urllib.error.HTTPError as exc:
         print(
@@ -189,15 +255,17 @@ def prepare_runtime_dirs(config: RunConfig, base_env: dict[str, str] | None = No
     source_profiles = config.project_dir / "profiles.yml"
     dest_profiles = config.profiles_dir / "profiles.yml"
 
-    if source_profiles.exists() and source_profiles.resolve() != dest_profiles.resolve():
+    resolved_source = source_profiles.resolve()
+    if source_profiles.exists() and resolved_source != dest_profiles.resolve():
         if dest_profiles.is_symlink() or dest_profiles.exists():
             dest_profiles.unlink()
         try:
-            dest_profiles.symlink_to(source_profiles)
+            dest_profiles.symlink_to(resolved_source)
         except OSError:
-            shutil.copyfile(source_profiles, dest_profiles)
+            _ = shutil.copyfile(resolved_source, dest_profiles)
 
     env = dict(os.environ if base_env is None else base_env)
+    env.pop("LOKI_BEARER_TOKEN", None)
     env["DBT_PROFILES_DIR"] = str(config.profiles_dir)
     env["DBT_TARGET_PATH"] = str(config.target_path)
     env["DBT_LOG_PATH"] = str(config.log_path)
@@ -205,10 +273,10 @@ def prepare_runtime_dirs(config: RunConfig, base_env: dict[str, str] | None = No
     return env
 
 
-def parse_run_results(target_path: Path) -> dict[str, Any]:
+def parse_run_results(target_path: Path) -> RunResultsSummary:
     """Extract safe summary counts and failed node unique_ids from run_results.json."""
     results_file = target_path / "run_results.json"
-    summary: dict[str, Any] = {
+    summary: RunResultsSummary = {
         "pass_count": 0,
         "warn_count": 0,
         "error_count": 0,
@@ -221,6 +289,9 @@ def parse_run_results(target_path: Path) -> dict[str, Any]:
     try:
         payload = json.loads(results_file.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
+        return summary
+
+    if not isinstance(payload, dict):
         return summary
 
     results = payload.get("results")
@@ -237,7 +308,7 @@ def parse_run_results(target_path: Path) -> dict[str, Any]:
             summary["pass_count"] += 1
         elif status == "warn":
             summary["warn_count"] += 1
-        elif status in {"error", "fail"}:
+        elif status in {"error", "fail", "runtime error"}:
             summary["error_count"] += 1
             if isinstance(unique_id, str) and unique_id:
                 failed_nodes.append(unique_id)
@@ -248,14 +319,17 @@ def parse_run_results(target_path: Path) -> dict[str, Any]:
     return summary
 
 
-def parse_freshness_results(target_path: Path) -> dict[str, Any]:
+def parse_freshness_results(target_path: Path) -> FreshnessSummary:
     """Extract safe freshness summary and stale source unique_ids from sources.json."""
     sources_file = target_path / "sources.json"
-    summary: dict[str, Any] = {
+    summary: FreshnessSummary = {
+        "sources_file_present": False,
         "pass_count": 0,
         "warn_count": 0,
         "error_count": 0,
+        "runtime_error_count": 0,
         "stale_sources": [],
+        "runtime_error_sources": [],
     }
     if not sources_file.is_file():
         return summary
@@ -265,11 +339,16 @@ def parse_freshness_results(target_path: Path) -> dict[str, Any]:
     except (OSError, json.JSONDecodeError):
         return summary
 
+    if not isinstance(payload, dict):
+        return summary
+
     results = payload.get("results")
     if not isinstance(results, list):
         return summary
 
+    summary["sources_file_present"] = True
     stale_sources: list[str] = []
+    runtime_error_sources: list[str] = []
     for item in results:
         if not isinstance(item, dict):
             continue
@@ -279,12 +358,17 @@ def parse_freshness_results(target_path: Path) -> dict[str, Any]:
             summary["pass_count"] += 1
         elif status == "warn":
             summary["warn_count"] += 1
-        elif status in {"error", "runtime error"}:
+        elif status == "error":
             summary["error_count"] += 1
             if isinstance(unique_id, str) and unique_id:
                 stale_sources.append(unique_id)
+        elif status == "runtime error":
+            summary["runtime_error_count"] += 1
+            if isinstance(unique_id, str) and unique_id:
+                runtime_error_sources.append(unique_id)
 
     summary["stale_sources"] = stale_sources
+    summary["runtime_error_sources"] = runtime_error_sources
     return summary
 
 
@@ -356,18 +440,38 @@ def run(config: RunConfig | None = None) -> int:
         if freshness_rc != 0:
             duration_s = round(time.monotonic() - started_at, 3)
             freshness_summary = parse_freshness_results(cfg.target_path)
+            is_stale_only = (
+                freshness_rc == 1
+                and freshness_summary["sources_file_present"]
+                and freshness_summary["runtime_error_count"] == 0
+                and len(freshness_summary["stale_sources"]) > 0
+            )
+            if is_stale_only:
+                emit_log(
+                    config=cfg,
+                    level="WARNING",
+                    event="freshness_guard_failed",
+                    message="Source freshness guard not met; skipping dbt build (J+1 catch-up)",
+                    extra={
+                        "freshness_exit_code": freshness_rc,
+                        "duration_s": duration_s,
+                        **freshness_summary,
+                    },
+                )
+                return 0
+
             emit_log(
                 config=cfg,
-                level="WARNING",
-                event="freshness_guard_failed",
-                message="Source freshness guard not met; skipping dbt build (J+1 catch-up)",
+                level="ERROR",
+                event="freshness_check_error",
+                message="dbt source freshness failed due to execution or configuration error",
                 extra={
-                    "freshness_exit_code": freshness_rc,
+                    "exit_code": freshness_rc,
                     "duration_s": duration_s,
                     **freshness_summary,
                 },
             )
-            return 0
+            return freshness_rc
 
     build_rc = run_dbt_command(
         ["build", "--fail-fast"],

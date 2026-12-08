@@ -5,8 +5,10 @@ import io
 import json
 import subprocess
 import urllib.error
+import urllib.request
+import urllib.response
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -39,6 +41,16 @@ def _make_config(
         loki_service_name="dbt-transform",
         loki_env=loki_env,
     )
+
+
+class _FakeResponse:
+    status = 204
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
 
 
 class TestRunConfigFromEnv:
@@ -74,6 +86,21 @@ class TestRunConfigFromEnv:
             }
         )
         assert secret not in repr(cfg)
+
+    @pytest.mark.parametrize(
+        "bad_target",
+        [
+            "--vars",
+            "-t",
+            "prod;rm",
+            "prod target",
+            "prod/sub",
+            "prod.1",
+        ],
+    )
+    def test_rejects_invalid_dbt_target(self, bad_target: str) -> None:
+        with pytest.raises(ValueError, match="DBT_TARGET"):
+            run_dbt.RunConfig.from_env({"DBT_TARGET": bad_target})
 
 
 class TestLokiUrlValidation:
@@ -119,6 +146,22 @@ class TestLokiUrlValidation:
         with pytest.raises(ValueError):
             run_dbt.validate_and_normalize_loki_url(bad_url)
 
+    @pytest.mark.parametrize(
+        "bad_url",
+        [
+            "https://logs.example.org:abc/loki/api/v1/push",
+            "https://logs.example.org:99999/loki/api/v1/push",
+            "https://logs.example.org/loki\r\nX-Injected: 1",
+            "https://logs.example.org/loki\n/api/v1/push",
+            "https://logs.example.org/loki /api/v1/push",
+            "https://logs.example.org/loki/api/v1/push?token=abc",
+            "https://logs.example.org/loki/api/v1/push#fragment",
+        ],
+    )
+    def test_rejects_invalid_port_and_control_chars_in_loki_url(self, bad_url: str) -> None:
+        with pytest.raises(ValueError):
+            run_dbt.validate_and_normalize_loki_url(bad_url)
+
 
 class TestPrepareRuntimeDirs:
     def test_creates_dirs_and_symlinks_profiles(self, tmp_path: Path) -> None:
@@ -148,6 +191,89 @@ class TestPrepareRuntimeDirs:
             cfg.project_dir / "profiles.yml"
         ).read_text(encoding="utf-8")
 
+    def test_strips_loki_bearer_token_from_dbt_env(self, tmp_path: Path) -> None:
+        cfg = _make_config(tmp_path)
+        env = run_dbt.prepare_runtime_dirs(
+            cfg,
+            base_env={
+                "DBT_HOST": "localhost",
+                "LOKI_BEARER_TOKEN": "secret-loki-token-must-be-stripped",
+            },
+        )
+        assert "LOKI_BEARER_TOKEN" not in env
+        assert env["DBT_HOST"] == "localhost"
+
+    def test_symlinks_resolved_path_when_project_dir_is_relative(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project_dir = tmp_path / "rel_project"
+        project_dir.mkdir()
+        (project_dir / "profiles.yml").write_text("document_ia:\n  target: prod\n", encoding="utf-8")
+        monkeypatch.chdir(tmp_path)
+
+        cfg = run_dbt.RunConfig(
+            project_dir=Path("rel_project"),
+            profiles_dir=tmp_path / "tmp_dbt",
+            target_path=tmp_path / "tmp_target",
+            log_path=tmp_path / "tmp_logs",
+            dbt_target="prod",
+            freshness_enabled=True,
+            loki_logging_enabled=False,
+            loki_url=None,
+            loki_bearer_token=None,
+            loki_service_name="dbt-transform",
+            loki_env="prod",
+        )
+
+        run_dbt.prepare_runtime_dirs(cfg, base_env={})
+        dest_profiles = cfg.profiles_dir / "profiles.yml"
+        assert dest_profiles.is_symlink()
+        assert dest_profiles.readlink().is_absolute()
+        assert dest_profiles.resolve() == (project_dir / "profiles.yml").resolve()
+        assert dest_profiles.read_text(encoding="utf-8") == "document_ia:\n  target: prod\n"
+
+
+class TestParsers:
+    def test_parsers_handle_non_dict_and_malformed_json(self, tmp_path: Path) -> None:
+        for raw in ("[]", "null", "{invalid json", '{"results": "not-a-list"}'):
+            (tmp_path / "run_results.json").write_text(raw, encoding="utf-8")
+            run_summary = run_dbt.parse_run_results(tmp_path)
+            assert run_summary == {
+                "pass_count": 0,
+                "warn_count": 0,
+                "error_count": 0,
+                "skip_count": 0,
+                "failed_nodes": [],
+            }
+
+            (tmp_path / "sources.json").write_text(raw, encoding="utf-8")
+            freshness_summary = run_dbt.parse_freshness_results(tmp_path)
+            assert freshness_summary == {
+                "sources_file_present": False,
+                "pass_count": 0,
+                "warn_count": 0,
+                "error_count": 0,
+                "runtime_error_count": 0,
+                "stale_sources": [],
+                "runtime_error_sources": [],
+            }
+
+        (tmp_path / "run_results.json").write_text(
+            json.dumps(
+                {
+                    "results": [
+                        {"unique_id": "model.document_ia_data.broken", "status": "runtime error"},
+                        {"unique_id": "model.document_ia_data.ok", "status": "success"},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        run_summary = run_dbt.parse_run_results(tmp_path)
+        assert run_summary["pass_count"] == 1
+        assert run_summary["error_count"] == 1
+        assert run_summary["failed_nodes"] == ["model.document_ia_data.broken"]
+
 
 class TestPushToLoki:
     def test_skips_push_when_loki_logging_disabled(self, tmp_path: Path) -> None:
@@ -157,7 +283,7 @@ class TestPushToLoki:
             loki_url="https://12345.logs.cockpit.fr-par.scw.cloud/loki/api/v1/push",
             loki_bearer_token="super-secret-token-value",
         )
-        with patch("scripts.run_dbt.urllib.request.urlopen") as mock_urlopen:
+        with patch("scripts.run_dbt._build_https_opener") as mock_builder:
             ok = run_dbt.push_to_loki(
                 config=cfg,
                 level="INFO",
@@ -165,7 +291,7 @@ class TestPushToLoki:
             )
 
         assert ok is False
-        mock_urlopen.assert_not_called()
+        mock_builder.assert_not_called()
 
     def test_pushes_with_bearer_header_and_normalized_url(self, tmp_path: Path) -> None:
         cfg = _make_config(
@@ -176,21 +302,15 @@ class TestPushToLoki:
             loki_env="shared",
         )
         captured_requests: list[Any] = []
+        fake_opener = MagicMock()
 
-        class _FakeResponse:
-            status = 204
-
-            def __enter__(self) -> _FakeResponse:
-                return self
-
-            def __exit__(self, *args: object) -> None:
-                return None
-
-        def _fake_urlopen(req: Any, timeout: float = 0.0) -> _FakeResponse:
+        def _fake_open(req: Any, timeout: float = 0.0) -> _FakeResponse:
             captured_requests.append((req, timeout))
             return _FakeResponse()
 
-        with patch("scripts.run_dbt.urllib.request.urlopen", side_effect=_fake_urlopen):
+        fake_opener.open.side_effect = _fake_open
+
+        with patch("scripts.run_dbt._build_https_opener", return_value=fake_opener):
             ok = run_dbt.push_to_loki(
                 config=cfg,
                 level="INFO",
@@ -243,7 +363,9 @@ class TestPushToLoki:
             hdrs=MagicMock(),
             fp=io.BytesIO(b"invalid token"),
         )
-        with patch("scripts.run_dbt.urllib.request.urlopen", side_effect=http_err):
+        fake_opener = MagicMock()
+        fake_opener.open.side_effect = http_err
+        with patch("scripts.run_dbt._build_https_opener", return_value=fake_opener):
             ok = run_dbt.push_to_loki(config=cfg, level="ERROR", record={"event": "build_failed"})
 
         assert ok is False
@@ -251,6 +373,45 @@ class TestPushToLoki:
         assert "HTTP status 401" in captured.err
         assert "ultra-secret-bearer" not in captured.err
         assert "ultra-secret-bearer" not in captured.out
+
+    @pytest.mark.parametrize("status_code", [302, 307])
+    def test_redirect_is_rejected_and_non_blocking(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        status_code: int,
+    ) -> None:
+        cfg = _make_config(
+            tmp_path,
+            loki_logging_enabled=True,
+            loki_url="https://12345.logs.cockpit.fr-par.scw.cloud/loki/api/v1/push",
+            loki_bearer_token="ultra-secret-redirect-token",
+        )
+        opener = run_dbt._build_https_opener()
+        headers = http.client.HTTPMessage()
+        headers["Location"] = "http://169.254.169.254/latest/meta-data/"
+        class _RedirectResponse(urllib.response.addinfourl):
+            msg: str = "Temporary Redirect"
+
+        redirect_resp = _RedirectResponse(
+            io.BytesIO(b""),
+            headers,
+            cfg.loki_url or "",
+            code=status_code,
+        )
+
+        with (
+            patch.object(urllib.request.HTTPSHandler, "https_open", return_value=redirect_resp) as mock_https,
+            patch("scripts.run_dbt._build_https_opener", return_value=opener),
+        ):
+            ok = run_dbt.push_to_loki(config=cfg, level="INFO", record={"event": "run_started"})
+
+        assert ok is False
+        assert mock_https.call_count == 1
+        captured = capsys.readouterr()
+        assert f"HTTP status {status_code}" in captured.err
+        assert "ultra-secret-redirect-token" not in captured.err
+        assert "ultra-secret-redirect-token" not in captured.out
 
     def test_network_error_is_non_blocking(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -261,10 +422,9 @@ class TestPushToLoki:
             loki_url="https://12345.logs.cockpit.fr-par.scw.cloud/loki/api/v1/push",
             loki_bearer_token="ultra-secret-bearer",
         )
-        with patch(
-            "scripts.run_dbt.urllib.request.urlopen",
-            side_effect=urllib.error.URLError("connection timed out"),
-        ):
+        fake_opener = MagicMock()
+        fake_opener.open.side_effect = urllib.error.URLError("connection timed out")
+        with patch("scripts.run_dbt._build_https_opener", return_value=fake_opener):
             ok = run_dbt.push_to_loki(config=cfg, level="INFO", record={"event": "run_started"})
 
         assert ok is False
@@ -281,10 +441,9 @@ class TestPushToLoki:
             loki_url="https://12345.logs.cockpit.fr-par.scw.cloud/loki/api/v1/push",
             loki_bearer_token="ultra-secret-bearer",
         )
-        with patch(
-            "scripts.run_dbt.urllib.request.urlopen",
-            side_effect=http.client.RemoteDisconnected("Remote end closed connection"),
-        ):
+        fake_opener = MagicMock()
+        fake_opener.open.side_effect = http.client.RemoteDisconnected("Remote end closed connection")
+        with patch("scripts.run_dbt._build_https_opener", return_value=fake_opener):
             ok = run_dbt.push_to_loki(config=cfg, level="INFO", record={"event": "run_started"})
 
         assert ok is False
@@ -391,9 +550,74 @@ class TestRunLifecycle:
         out_lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
         assert out_lines[-1]["event"] == "freshness_guard_failed"
         assert out_lines[-1]["level"] == "WARNING"
+        assert out_lines[-1]["sources_file_present"] is True
         assert out_lines[-1]["stale_sources"] == ["source.document_ia_data.data_prod.event_store"]
+        assert out_lines[-1]["runtime_error_count"] == 0
+        assert out_lines[-1]["runtime_error_sources"] == []
         assert out_lines[-1]["warn_count"] == 1
         assert out_lines[-1]["error_count"] == 1
+
+    def test_freshness_config_error_exits_nonzero(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        cfg = _make_config(tmp_path, freshness_enabled=True, loki_logging_enabled=False)
+        commands_run: list[list[str]] = []
+
+        def _fake_run(cmd: list[str], env: dict[str, str], check: bool = False) -> subprocess.CompletedProcess[str]:
+            commands_run.append(cmd)
+            if "freshness" in cmd:
+                return subprocess.CompletedProcess(cmd, 2)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with patch("scripts.run_dbt.subprocess.run", side_effect=_fake_run):
+            rc = run_dbt.run(cfg)
+
+        assert rc == 2
+        assert len(commands_run) == 2
+        out_lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
+        assert out_lines[-1]["event"] == "freshness_check_error"
+        assert out_lines[-1]["level"] == "ERROR"
+        assert out_lines[-1]["exit_code"] == 2
+        assert out_lines[-1]["sources_file_present"] is False
+
+    def test_freshness_runtime_error_exits_nonzero(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        cfg = _make_config(tmp_path, freshness_enabled=True, loki_logging_enabled=False)
+        commands_run: list[list[str]] = []
+
+        def _fake_run(cmd: list[str], env: dict[str, str], check: bool = False) -> subprocess.CompletedProcess[str]:
+            commands_run.append(cmd)
+            if "freshness" in cmd:
+                (cfg.target_path / "sources.json").write_text(
+                    json.dumps(
+                        {
+                            "results": [
+                                {
+                                    "unique_id": "source.document_ia_data.data_prod.event_store",
+                                    "status": "runtime error",
+                                }
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return subprocess.CompletedProcess(cmd, 1)
+            return subprocess.CompletedProcess(cmd, 0)
+
+        with patch("scripts.run_dbt.subprocess.run", side_effect=_fake_run):
+            rc = run_dbt.run(cfg)
+
+        assert rc == 1
+        assert len(commands_run) == 2
+        out_lines = [json.loads(line) for line in capsys.readouterr().out.strip().splitlines()]
+        assert out_lines[-1]["event"] == "freshness_check_error"
+        assert out_lines[-1]["level"] == "ERROR"
+        assert out_lines[-1]["exit_code"] == 1
+        assert out_lines[-1]["sources_file_present"] is True
+        assert out_lines[-1]["runtime_error_count"] == 1
+        assert out_lines[-1]["runtime_error_sources"] == ["source.document_ia_data.data_prod.event_store"]
+        assert out_lines[-1]["stale_sources"] == []
 
     def test_freshness_disabled_skips_source_freshness(self, tmp_path: Path) -> None:
         cfg = _make_config(tmp_path, freshness_enabled=False, loki_logging_enabled=False)
@@ -475,26 +699,20 @@ class TestRunLifecycle:
             loki_bearer_token=loki_secret,
         )
         sent_bodies: list[str] = []
+        fake_opener = MagicMock()
 
-        class _FakeResponse:
-            status = 204
-
-            def __enter__(self) -> _FakeResponse:
-                return self
-
-            def __exit__(self, *args: object) -> None:
-                return None
-
-        def _fake_urlopen(req: Any, timeout: float = 0.0) -> _FakeResponse:
+        def _fake_open(req: Any, timeout: float = 0.0) -> _FakeResponse:
             sent_bodies.append(req.data.decode("utf-8"))
             return _FakeResponse()
+
+        fake_opener.open.side_effect = _fake_open
 
         with (
             patch(
                 "scripts.run_dbt.subprocess.run",
                 return_value=subprocess.CompletedProcess(["dbt"], 0),
             ),
-            patch("scripts.run_dbt.urllib.request.urlopen", side_effect=_fake_urlopen),
+            patch("scripts.run_dbt._build_https_opener", return_value=fake_opener),
         ):
             rc = run_dbt.run(cfg)
 

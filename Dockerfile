@@ -17,12 +17,13 @@ WORKDIR /build
 COPY dbt_project.yml profiles.yml packages.yml package-lock.yml ./
 RUN DBT_PROFILES_DIR=/build dbt deps --project-dir /build
 
-# Remove packaging tools from the virtual environment to minimize runtime attack surface
+# Remove packaging tools from the virtual environment and lock read-only permissions
 RUN /opt/venv/bin/python -m pip uninstall -y pip setuptools wheel \
     && rm -rf /opt/venv/bin/pip* \
               /opt/venv/lib/python3.12/site-packages/pip* \
               /opt/venv/lib/python3.12/site-packages/setuptools* \
-              /opt/venv/lib/python3.12/site-packages/wheel*
+              /opt/venv/lib/python3.12/site-packages/wheel* \
+    && chmod -R a+rX,a-w /opt/venv /build/dbt_packages
 
 
 FROM python:3.12-slim AS runtime
@@ -48,19 +49,18 @@ RUN /usr/local/bin/python -m pip uninstall -y pip setuptools wheel || true \
 
 WORKDIR /app
 
-COPY --from=builder /opt/venv /opt/venv
-COPY --from=builder /build/dbt_packages /app/dbt_packages
-COPY dbt_project.yml profiles.yml packages.yml package-lock.yml ./
-COPY models ./models
-COPY macros ./macros
-COPY seeds ./seeds
-COPY snapshots ./snapshots
-COPY tests ./tests
-COPY analyses ./analyses
-COPY scripts/run_dbt.py ./scripts/run_dbt.py
+COPY --from=builder --chown=root:root /opt/venv /opt/venv
+COPY --from=builder --chown=root:root /build/dbt_packages /app/dbt_packages
+COPY --chown=root:root dbt_project.yml profiles.yml packages.yml package-lock.yml ./
+COPY --chown=root:root models ./models
+COPY --chown=root:root macros ./macros
+COPY --chown=root:root seeds ./seeds
+COPY --chown=root:root snapshots ./snapshots
+COPY --chown=root:root tests ./tests
+COPY --chown=root:root analyses ./analyses
+COPY --chown=root:root scripts/run_dbt.py ./scripts/run_dbt.py
 
-RUN chown -R root:root /app /opt/venv \
-    && chmod -R a+rX,a-w /app /opt/venv
+RUN chmod -R a+rX,a-w /app
 
 USER 10001:10001
 
