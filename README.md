@@ -97,7 +97,7 @@ les événements des **N derniers mois** (défaut : 1), via la macro
 `dev_event_store_lookback_months`. Pour élargir :
 
 ```bash
-dbt build --vars '{dev_event_store_lookback_months: 3}'
+uv run dbt build --vars '{dev_event_store_lookback_months: 3}'
 ```
 
 Un `--full-refresh` ignore le watermark incrémental (la fenêtre de lookback

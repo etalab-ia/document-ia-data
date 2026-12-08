@@ -25,6 +25,7 @@ jobs:
         with:
           version: "0.13.6"
           enable-cache: true
+          cache-suffix: python-dev
 
       - name: Install Python test & lint tools
         run: uv sync --frozen --only-group python-dev
@@ -72,6 +73,7 @@ jobs:
         with:
           version: "0.13.6"
           enable-cache: true
+          cache-suffix: dbt
 
       - name: Install dbt & SQLFluff dependencies
         run: uv sync --frozen

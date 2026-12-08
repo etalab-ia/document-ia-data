@@ -1,5 +1,6 @@
 UV := uv
-DBT := $(UV) run dbt
+UV_RUN := $(UV) run --frozen
+DBT := $(UV_RUN) dbt
 
 .PHONY: help install deps debug build run test lint lint-py test-py docs clean
 
@@ -26,13 +27,13 @@ test: ## Exécute les tests dbt
 	$(DBT) test
 
 lint: ## Lint les modèles SQL avec sqlfluff
-	$(UV) run sqlfluff lint models/
+	$(UV_RUN) sqlfluff lint models/
 
 lint-py: ## Lint les scripts et tests Python avec ruff
-	$(UV) run ruff check scripts/ tests_py/
+	$(UV_RUN) ruff check scripts/ tests_py/
 
 test-py: ## Exécute les tests unitaires Python avec pytest
-	$(UV) run pytest tests_py/
+	$(UV_RUN) pytest tests_py/
 
 docs: ## Génère et sert la documentation
 	$(DBT) docs generate
