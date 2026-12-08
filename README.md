@@ -1,19 +1,20 @@
 # document-ia-data
 
-Models de transformation de données pour Document-IA.
+Modèles de transformation de données pour Document-IA.
 
 Projet [dbt Core](https://docs.getdbt.com/) (>= 1.12) avec l'adaptateur PostgreSQL,
-exécuté contre l'add-on PostgreSQL de l'application (Scalingo). Les trois
-environnements applicatifs (prod, staging, sandbox) sont consolidés dans les
+exécuté contre **Scaleway Managed PostgreSQL 16** (`docia_analytics`, provisionné
+via `document-ia-infra/stacks/postgres_analytics`) avec un rôle unique `dbt`. Les
+trois environnements applicatifs (prod, staging, sandbox) sont consolidés dans les
 mêmes schémas dbt.
 
 ## Prérequis
 
-- Python 3.10 ou plus (3.12 en CI)
+- Python 3.12 (utilisé en CI et dans l'image Docker)
 - `make`
-- [CLI Scalingo](https://doc.scalingo.com/platform/cli/start) (`scalingo login`),
-  avec accès à l'application qui porte l'add-on PostgreSQL
-- Identifiants du rôle Postgres `dbt_dev` (mot de passe hors git)
+- Accès au tunnel SSH / port-forward Kubernetes vers la base `docia_analytics`
+- Identifiants du rôle Postgres `dbt` (mot de passe hors git)
+- Optionnel : Docker (pour exécuter l'image durcie `docia-dbt` en local)
 
 ## Installation
 
@@ -22,11 +23,11 @@ make install          # virtualenv .venv + dépendances + packages dbt (dbt_util
 cp .env.example .env  # variables de connexion (chargées automatiquement par dbt)
 ```
 
-Renseigner dans `.env` le nom de la base, le mot de passe `dbt_dev` et le port
-du tunnel (voir ci-dessous).
+Renseigner dans `.env` le nom de la base (`docia_analytics`), le rôle (`dbt`), le
+mot de passe et le port local du tunnel.
 
 `make install` suffit : les cibles `make` appellent `.venv/bin/dbt` sans activer
-le virtualenv. Pour utiliser `dbt` / `sqlfluff` directement :
+le virtualenv. Pour utiliser `dbt` / `sqlfluff` / `pytest` / `ruff` directement :
 
 ```bash
 source .venv/bin/activate
@@ -35,58 +36,34 @@ source .venv/bin/activate
 ## Configuration
 
 Aucun secret n'est versionné. `profiles.yml` lit uniquement des variables
-d'environnement (fichier `.env` local, ou export shell).
-
-En **dev**, dbt tourne sur la machine locale mais lit et écrit sur l'add-on
-PostgreSQL Scalingo : lecture des schémas landing `data_*`, écriture dans le
-schéma `dbt_dev`, avec le rôle `dbt_dev`. La cible `prod` utilise le rôle
-`dbt_prod` et le schéma `dbt_prod` sur le même add-on.
+d'environnement (fichier `.env` local, ou variables injectées par le CronJob
+Kubernetes `dbt-transform`).
 
 | Variable | `.env` local (dev) | Défaut `profiles.yml` (`dev` / `prod`) | Rôle |
 | --- | --- | --- | --- |
 | `DBT_TARGET` | `dev` | `dev` / — | Cible dbt (`dev` ou `prod`) |
-| `DBT_HOST` | `127.0.0.1` | `localhost` | Bout local du tunnel Scalingo |
-| `DBT_PORT` | port affiché par `db-tunnel` (ex. `10000`) | `5432` | Port du tunnel |
-| `DBT_DBNAME` | nom de la base de l'add-on | `document_ia` | Base PostgreSQL Scalingo |
-| `DBT_USER` | `dbt_dev` | `document_ia` | Rôle d'exécution (`dbt_dev` en dev, `dbt_prod` en prod) |
+| `DBT_HOST` | `127.0.0.1` (`host.docker.internal` sous Docker macOS) | `localhost` | Hôte PostgreSQL (tunnel local ou endpoint Scaleway) |
+| `DBT_PORT` | `5432` (ou port local du tunnel) | `5432` | Port PostgreSQL |
+| `DBT_DBNAME` | `docia_analytics` | `document_ia` | Base PostgreSQL cible |
+| `DBT_USER` | `dbt` | `document_ia` | Rôle d'exécution unique `dbt` (Scaleway) |
 | `DBT_PASSWORD` | mot de passe du rôle | `document_ia` | Mot de passe (jamais commité) |
 | `DBT_SCHEMA` | `dbt_dev` | `dbt_dev` / `dbt_prod` | Schéma d'écriture des modèles |
-| `DBT_SSLMODE` | `require` | `prefer` / `require` | Mode SSL vers l'add-on |
+| `DBT_SSLMODE` | `require` | `prefer` / `require` | Mode SSL vers PostgreSQL |
 | `DBT_THREADS` | `4` | `4` | Parallélisme dbt |
+| `DBT_FRESHNESS_CHECK_ENABLED` | `true` | — | Active la garde de fraîcheur dans `scripts/run_dbt.py` |
+| `DBT_FRESHNESS_MAX_AGE_HOURS` | `24` | — | Seuil `warn_after` en heures (`error_after` prod = `+12h`) |
+| `APP_ENV` | `local` (`shared` en CronJob) | — | Label `env` des logs structurés / Loki (prioritaire sur `LOKI_ENV` et `DBT_TARGET`) |
+| `LOKI_LOGGING_ENABLED` | `false` (`true` en CronJob) | — | Active l'envoi des logs vers Scaleway Cockpit Loki (`false` par défaut) |
+| `LOKI_URL` | *(optionnel)* | — | URL HTTPS Scaleway Cockpit Loki (`/loki/api/v1/push`) |
+| `LOKI_BEARER_TOKEN` | *(optionnel)* | — | Jeton Bearer Loki (jamais loggué) |
 
-Les défauts de `profiles.yml` servent surtout à la CI (Postgres éphémère). En
-développement, `.env` doit pointer vers le tunnel et le rôle `dbt_dev`.
+Les défauts de `profiles.yml` servent uniquement à la CI (Postgres éphémère).
 
 ## Développement en local
 
-dbt s'exécute en local, contre le schéma `dbt_dev` de l'add-on. Un tunnel SSH
-Scalingo est obligatoire : Postgres n'est pas exposé publiquement.
-
-1. Ouvrir le tunnel (le laisser tourner) :
-
-```bash
-scalingo --app <app> db-tunnel SCALINGO_POSTGRESQL_URL
-```
-
-Noter le port local affiché (souvent `10000`). Le nom de la base se lit dans
-l'URL (`scalingo --app <app> env-get SCALINGO_POSTGRESQL_URL`) ; le user et le
-mot de passe à utiliser sont ceux du rôle **`dbt_dev`**, pas ceux de l'URL
-admin.
-
-2. Compléter `.env` :
-
-```bash
-DBT_TARGET=dev
-DBT_HOST=127.0.0.1
-DBT_PORT=10000          # port affiché par db-tunnel
-DBT_DBNAME=<dbname>     # base de l'add-on
-DBT_USER=dbt_dev
-DBT_PASSWORD=<password>
-DBT_SCHEMA=dbt_dev
-DBT_SSLMODE=require
-```
-
-3. Vérifier puis construire (le tunnel doit rester ouvert) :
+1. Ouvrir un tunnel vers la base `docia_analytics` (port-forward Kubernetes ou tunnel SSH).
+2. Compléter `.env` à partir de `.env.example`.
+3. Vérifier puis construire :
 
 ```bash
 make debug            # vérifie la configuration et la connexion
@@ -98,12 +75,19 @@ make docs             # génère et sert la documentation dbt
 Autres cibles : `make run`, `make test`, `make deps`, `make clean`. Liste :
 `make help`.
 
-Le lint utilise [SQLFluff](https://docs.sqlfluff.com/) 4.x, dialecte Postgres,
+Le lint SQL utilise [SQLFluff](https://docs.sqlfluff.com/) 4.x, dialecte Postgres,
 templater dbt (voir [`.sqlfluff`](.sqlfluff) ; `macros/` et `scripts/` sont
 ignorés). Corriger automatiquement :
 
 ```bash
 sqlfluff fix models/
+```
+
+Lint et tests unitaires Python (`scripts/run_dbt.py`) :
+
+```bash
+ruff check scripts/ tests_py/
+pytest tests_py/
 ```
 
 En cible `dev`, les modèles incrémentaux `stg_*_event_store` ne chargent que
@@ -117,6 +101,51 @@ dbt build --vars '{dev_event_store_lookback_months: 3}'
 
 Un `--full-refresh` ignore le watermark incrémental (la fenêtre de lookback
 `dev` s'applique toujours).
+
+## Exécution Docker locale (image durcie `docia-dbt`)
+
+L'image de production est construite en multi-stage `python:3.12-slim`
+(`linux/amd64`), sans `git` ni `pip`, exécutée en UID `10001:10001` avec un
+système de fichiers racine en lecture seule (`--read-only`) et `/tmp` inscriptible.
+Détails d'architecture runtime, sécurité et pipeline CD :
+[docs/DOCKER_RUNTIME_AND_CD.md](docs/DOCKER_RUNTIME_AND_CD.md).
+
+Construire l'image localement :
+
+```bash
+docker build --platform linux/amd64 -t docia-dbt:local .
+```
+
+Exécuter le conteneur contre un tunnel local :
+
+- **Linux** (`--network=host`, tunnel sur `127.0.0.1`) :
+
+```bash
+docker run --rm \
+  --network=host \
+  --read-only \
+  --tmpfs /tmp:rw,size=64m \
+  --user 10001:10001 \
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges \
+  --env-file .env \
+  -e DBT_HOST=127.0.0.1 \
+  docia-dbt:local
+```
+
+- **macOS** (Docker Desktop — joindre le tunnel hôte via `host.docker.internal`) :
+
+```bash
+docker run --rm \
+  --read-only \
+  --tmpfs /tmp:rw,size=64m \
+  --user 10001:10001 \
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges \
+  --env-file .env \
+  -e DBT_HOST=host.docker.internal \
+  docia-dbt:local
+```
 
 ## Modèles
 
@@ -157,18 +186,10 @@ flowchart LR
 
 ## Cible `prod`
 
-Même add-on PostgreSQL, autre rôle et autre schéma : `dbt_prod` écrit dans
-`dbt_prod`. Le tunnel Scalingo est le même qu'en dev ; seuls user, mot de passe
-et `DBT_TARGET` / `DBT_SCHEMA` changent.
-
-```bash
-DBT_TARGET=prod \
-DBT_HOST=127.0.0.1 DBT_PORT=10000 DBT_DBNAME=... \
-DBT_USER=dbt_prod DBT_PASSWORD=... \
-DBT_SCHEMA=dbt_prod \
-DBT_SSLMODE=require \
-dbt build
-```
+En production, le CronJob Kubernetes `dbt-transform` (déployé par
+`document-ia-infra/stacks/dbt`) exécute l'image `docia-dbt:<tag>` avec
+`DBT_TARGET=prod`, `DBT_SCHEMA=dbt_prod`, `DBT_DBNAME=docia_analytics`,
+`DBT_USER=dbt` et `DBT_SSLMODE=require`.
 
 En `prod`, pas de lookback temporel sur `event_store` : historique complet, puis
 incrémental sur `created_at`. Ne pas lancer `prod` depuis un poste de
@@ -176,90 +197,47 @@ développement sauf besoin explicite.
 
 ## Permissions base de données
 
-Les schémas et grants de l'add-on Scalingo sont posés par des scripts SQL versionnés
-dans [`scripts/sql/`](scripts/sql/) :
+Sur Scaleway Managed PostgreSQL 16 (`docia_analytics`), les schémas et droits du
+rôle unique `dbt` et du rôle `metabase` sont gérés par Pulumi dans
+`document-ia-infra/stacks/postgres_analytics`.
 
-```mermaid
-flowchart LR
-  subgraph apps [Environnements applicatifs]
-    appProd[app prod]
-    appStaging[app staging]
-    appSandbox[app sandbox]
-  end
-
-  subgraph landing [Landing anonymisé]
-    dataProd[data_prod]
-    dataStaging[data_staging]
-    dataSandbox[data_sandbox]
-  end
-
-  subgraph dbtSchemas [Schémas dbt]
-    dbtDevSchema[dbt_dev]
-    dbtProdSchema[dbt_prod]
-  end
-
-  admin["admin document_ia_admin"]
-  dbtDevUser[dbt_dev]
-  dbtProdUser[dbt_prod]
-  metabaseUser[metabase]
-
-  appProd -->|"réplication + anonymisation"| dataProd
-  appStaging -->|"réplication + anonymisation"| dataStaging
-  appSandbox -->|"réplication + anonymisation"| dataSandbox
-
-  admin -->|"écriture owner"| dataProd
-  admin -->|"écriture owner"| dataStaging
-  admin -->|"écriture owner"| dataSandbox
-
-  dbtDevUser -->|"SELECT"| dataProd
-  dbtDevUser -->|"SELECT"| dataStaging
-  dbtDevUser -->|"SELECT"| dataSandbox
-  dbtDevUser -->|"ownership + write"| dbtDevSchema
-
-  dbtProdUser -->|"SELECT"| dataProd
-  dbtProdUser -->|"SELECT"| dataStaging
-  dbtProdUser -->|"SELECT"| dataSandbox
-  dbtProdUser -->|"ownership + write"| dbtProdSchema
-
-  metabaseUser -->|"SELECT"| dbtProdSchema
-```
-
-| Utilisateur | Étape | Droits |
-| --- | --- | --- |
-| `document_ia_admin` (admin) | Réplication / anonymisation | Owner et écriture sur `data_*` ; ownership de `public` (config Metabase) |
-| `dbt_dev` | Transformation (dev local via tunnel) | SELECT sur les 3 `data_*` ; ownership complet de `dbt_dev` |
-| `dbt_prod` | Transformation (env de production) | SELECT sur les 3 `data_*` ; ownership complet de `dbt_prod` |
-| `metabase` | Analytics | SELECT sur `dbt_prod` uniquement (y compris tables recréées par `dbt build`) |
-
-À appliquer une fois, dans l'ordre, avec trois connexions distinctes. Détail et
-vérifications : [scripts/sql/README.md](scripts/sql/README.md).
+Les anciens scripts SQL manuels pour l'add-on **Scalingo** (rôles distincts
+`dbt_dev` / `dbt_prod`) restent consultables dans [`scripts/sql/`](scripts/sql/)
+pendant la période de transition (voir [scripts/sql/README.md](scripts/sql/README.md)).
 
 ## Structure
 
-| Chemin                | Contenu                                                            |
-| --------------------- | ------------------------------------------------------------------ |
-| `dbt_project.yml`     | Configuration du projet et des couches de modèles                  |
-| `profiles.yml`        | Connexions `dev` (`dbt_dev`) et `prod` (`dbt_prod`), pilotées par l'environnement |
-| `packages.yml`        | Packages dbt (`dbt_utils`)                                         |
-| `models/`             | Modèles, organisés en `staging` / `core` / `analytics` (voir [models/README.md](models/README.md)) |
-| `macros/`             | Macros Jinja (`limit_event_store_by_created_at`)                   |
-| `seeds/`              | Données de référence versionnées en CSV                            |
-| `snapshots/`          | Historisation des tables sources                                   |
-| `tests/`              | Tests SQL sur mesure                                               |
-| `analyses/`           | Requêtes exploratoires, compilées mais non matérialisées           |
-| `scripts/sql/`        | Scripts de permissions Postgres (schémas, grants, default privileges) |
-| `.sqlfluff`           | Règles de lint SQL (dialecte postgres, templater dbt)              |
+| Chemin | Contenu |
+| --- | --- |
+| `Dockerfile` | Image durcie multi-stage `python:3.12-slim` (`linux/amd64`, UID `10001`, RO rootfs) |
+| `.dockerignore` | Exclusions du contexte Docker (secrets, git, artefacts locaux, docs, tests) |
+| `requirements-runtime.txt` | Dépendances runtime minimales (`dbt-core`, `dbt-postgres`) |
+| `requirements.txt` | Dépendances dev & CI (`-r requirements-runtime.txt`, `sqlfluff`, `pytest`, `ruff`) |
+| `dbt_project.yml` | Configuration du projet et des couches de modèles |
+| `profiles.yml` | Connexions `dev` et `prod`, pilotées par variables d'environnement |
+| `packages.yml` / `package-lock.yml` | Packages dbt verrouillés (`dbt_utils`) |
+| `models/` | Modèles organisés en `staging` / `core` / `analytics` (voir [models/README.md](models/README.md)) |
+| `macros/` | Macros Jinja (`limit_event_store_by_created_at`) |
+| `seeds/` | Données de référence versionnées en CSV |
+| `snapshots/` | Historisation des tables sources |
+| `tests/` | Tests SQL dbt sur mesure |
+| `tests_py/` | Tests unitaires Python (`pytest`) pour `scripts/run_dbt.py` |
+| `analyses/` | Requêtes exploratoires, compilées mais non matérialisées |
+| `scripts/run_dbt.py` | Entrypoint Python durci (préparation `/tmp`, pré-check PG, fraîcheur, build, Loki) |
+| `scripts/sql/` | Scripts legacy Scalingo (période de transition) |
+| `docs/DOCKER_RUNTIME_AND_CD.md` | Documentation d'architecture runtime Docker, observabilité Loki et pipeline CD |
+| `.github/workflows/ci.yml` | CI PR / `main` (Python lint+tests, Postgres 16 + SQLFluff + dbt build, smoke test Docker) |
+| `.github/workflows/cd.yml` | CD release / `workflow_dispatch` (validation SemVer, smoke test durci, push Scaleway Registry) |
+| `.sqlfluff` | Règles de lint SQL (dialecte postgres, templater dbt) |
 
-Les modèles sont matérialisés dans le schéma `DBT_SCHEMA` de l'add-on
-(`dbt_dev` en cible `dev`, `dbt_prod` en cible `prod`). Les sources staging
-lisent les trois schémas landing `data_prod` / `data_staging` / `data_sandbox`.
+## Intégration et déploiement continus
 
-## Intégration continue
-
-Le workflow [`.github/workflows/ci.yml`](.github/workflows/ci.yml) n'utilise
-**pas** l'add-on Scalingo. Il exécute sur chaque pull request (et push sur
-`main`) un Postgres 16 éphémère et Python 3.12 :
-
-1. `dbt deps` puis `dbt debug`
-2. `sqlfluff lint models/`
-3. création des schémas landing (`organization` + `event_store`), puis `dbt build --fail-fast`
+- **CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) : déclenchée sur
+  chaque pull request et push sur `main`. Exécute :
+  1. `ruff check scripts/ tests_py/` et `pytest tests_py/`
+  2. Postgres 16 éphémère : `dbt deps`, `dbt debug`, `sqlfluff lint models/`, seed des schémas `data_*`, `dbt source freshness`, `dbt build --fail-fast`
+  3. Build Docker `linux/amd64` + smoke test durci `--read-only` (sans push).
+- **CD** ([`.github/workflows/cd.yml`](.github/workflows/cd.yml)) : déclenchée sur
+  publication de release GitHub ou `workflow_dispatch` (tag SemVer strict, `:latest`
+  interdit). Construit l'image `linux/amd64`, exécute le smoke test durci en lecture
+  seule, puis publie `${SCW_REGISTRY_ENDPOINT}/docia-dbt:<tag>`.

@@ -1,3 +1,11 @@
+> **Avertissement — Legacy Scalingo**
+>
+> Les scripts de ce répertoire documentent et provisionnent les permissions de l'ancien add-on
+> PostgreSQL **Scalingo** (rôles distincts `dbt_dev` et `dbt_prod`).
+> Sur la cible **Scaleway Managed PostgreSQL 16** (`docia_analytics`, provisionnée par
+> `document-ia-infra/stacks/postgres_analytics`), un rôle unique `dbt` est géré par Infrastructure as Code.
+> Ce répertoire est conservé uniquement pour la période de transition.
+
 # Permissions Postgres (add-on Scalingo)
 
 Scripts SQL à appliquer une fois (ou après modification) pour poser les schémas

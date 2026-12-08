@@ -1,0 +1,39 @@
+# Version control & CI
+.git
+.gitignore
+.github
+
+# IDE & OS
+.idea
+.vscode
+.DS_Store
+
+# Virtualenvs & secrets
+.venv
+venv
+.env
+.env.*
+
+# dbt generated artifacts
+target/
+logs/
+dbt_packages/
+
+# Non-runtime scripts, tests, docs & tooling
+scripts/sql/
+tests_py/
+docs/
+Makefile
+README.md
+LICENSE
+.sqlfluff
+.sqlfluffignore
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
