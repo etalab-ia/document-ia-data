@@ -1,0 +1,307 @@
+name: CI - Quality, dbt & Docker
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Python lint & unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test & lint tools
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest~=8.3.0 ruff~=0.9.0
+
+      - name: Lint Python scripts and tests
+        run: ruff check scripts/ tests_py/
+
+      - name: Run Python unit tests
+        run: pytest tests_py/
+
+  dbt:
+    name: dbt build, freshness & SQLFluff
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: document_ia
+          POSTGRES_USER: document_ia
+          POSTGRES_PASSWORD: document_ia
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U document_ia -d document_ia"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      DBT_TARGET: dev
+      DBT_HOST: 127.0.0.1
+      DBT_PORT: "5432"
+      DBT_DBNAME: document_ia
+      DBT_USER: document_ia
+      DBT_PASSWORD: document_ia
+      DBT_SCHEMA: dbt_dev
+      DBT_SSLMODE: disable
+      DBT_THREADS: "4"
+      DBT_SEND_ANONYMOUS_USAGE_STATS: "false"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dbt & SQLFluff dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Install dbt packages
+        run: dbt deps
+
+      - name: Verify dbt configuration & Postgres connection
+        run: dbt debug
+
+      - name: Lint SQL models with SQLFluff
+        run: sqlfluff lint models/
+
+      - name: Seed landing schemas with recent sample data
+        env:
+          PGPASSWORD: document_ia
+        run: |
+          psql -h 127.0.0.1 -U document_ia -d document_ia -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          DECLARE
+            env_schema TEXT;
+            org_id UUID;
+            exec_id TEXT;
+          BEGIN
+            FOREACH env_schema IN ARRAY ARRAY['data_prod', 'data_staging', 'data_sandbox'] LOOP
+              EXECUTE format('CREATE SCHEMA IF NOT EXISTS %I', env_schema);
+
+              EXECUTE format(
+                'CREATE TABLE IF NOT EXISTS %I.organization (
+                   id UUID PRIMARY KEY,
+                   contact_email VARCHAR NOT NULL,
+                   name VARCHAR NOT NULL,
+                   platform_role VARCHAR NOT NULL,
+                   created_at TIMESTAMPTZ NOT NULL,
+                   updated_at TIMESTAMPTZ NOT NULL
+                 )',
+                env_schema
+              );
+
+              EXECUTE format(
+                'CREATE TABLE IF NOT EXISTS %I.event_store (
+                   id UUID PRIMARY KEY,
+                   workflow_id VARCHAR NOT NULL,
+                   execution_id VARCHAR NOT NULL,
+                   created_at TIMESTAMPTZ NOT NULL,
+                   event_type VARCHAR NOT NULL,
+                   organization_id UUID
+                 )',
+                env_schema
+              );
+
+              org_id := gen_random_uuid();
+              exec_id := env_schema || '-exec-001';
+
+              EXECUTE format(
+                'INSERT INTO %I.organization (id, contact_email, name, platform_role, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, NOW() - INTERVAL ''1 day'', NOW())',
+                env_schema
+              ) USING org_id, env_schema || '@example.gouv.fr', 'Org ' || env_schema, 'standard';
+
+              EXECUTE format(
+                'INSERT INTO %I.event_store (id, workflow_id, execution_id, created_at, event_type, organization_id)
+                 VALUES
+                   (gen_random_uuid(), ''wf-ci'', $1, NOW() - INTERVAL ''10 minutes'', ''WorkflowExecutionStarted'', $2),
+                   (gen_random_uuid(), ''wf-ci'', $1, NOW() - INTERVAL ''5 minutes'', ''WorkflowExecutionCompleted'', $2)',
+                env_schema
+              ) USING exec_id, org_id;
+            END LOOP;
+          END $$;
+          SQL
+
+      - name: Check source freshness
+        run: dbt source freshness
+
+      - name: Run dbt build
+        run: dbt build --fail-fast
+
+  docker-smoke:
+    name: Docker build & read-only smoke test
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: document_ia
+          POSTGRES_USER: document_ia
+          POSTGRES_PASSWORD: document_ia
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U document_ia -d document_ia"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build linux/amd64 image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: docia-dbt:ci-test
+
+      - name: Run hardened read-only smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --read-only \
+            --tmpfs /tmp:rw,size=64m \
+            --user 10001:10001 \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges \
+            --entrypoint /bin/sh \
+            docia-dbt:ci-test -c '
+              set -eu
+              test -d /app/dbt_packages/dbt_utils
+              if command -v git >/dev/null 2>&1; then
+                echo "ERROR: git must not be present in runtime image" >&2
+                exit 1
+              fi
+              if command -v pip >/dev/null 2>&1 || command -v pip3 >/dev/null 2>&1; then
+                echo "ERROR: pip must not be present in runtime image" >&2
+                exit 1
+              fi
+              if python -m pip --version >/dev/null 2>&1; then
+                echo "ERROR: pip module must not be importable in runtime image" >&2
+                exit 1
+              fi
+              if python -c "import ensurepip" >/dev/null 2>&1; then
+                echo "ERROR: ensurepip module must not be importable in runtime image" >&2
+                exit 1
+              fi
+              mkdir -p /tmp/.dbt /tmp/dbt-target /tmp/dbt-logs
+              ln -sf /app/profiles.yml /tmp/.dbt/profiles.yml
+              dbt --version
+              dbt parse \
+                --target prod \
+                --profiles-dir /tmp/.dbt \
+                --project-dir /app \
+                --target-path /tmp/dbt-target \
+                --log-path /tmp/dbt-logs
+            '
+
+      - name: Seed landing schemas for entrypoint integration test
+        env:
+          PGPASSWORD: document_ia
+        run: |
+          psql -h 127.0.0.1 -U document_ia -d document_ia -v ON_ERROR_STOP=1 <<'SQL'
+          DO $$
+          DECLARE
+            env_schema TEXT;
+            org_id UUID;
+            exec_id TEXT;
+          BEGIN
+            FOREACH env_schema IN ARRAY ARRAY['data_prod', 'data_staging', 'data_sandbox'] LOOP
+              EXECUTE format('CREATE SCHEMA IF NOT EXISTS %I', env_schema);
+
+              EXECUTE format(
+                'CREATE TABLE IF NOT EXISTS %I.organization (
+                   id UUID PRIMARY KEY,
+                   contact_email VARCHAR NOT NULL,
+                   name VARCHAR NOT NULL,
+                   platform_role VARCHAR NOT NULL,
+                   created_at TIMESTAMPTZ NOT NULL,
+                   updated_at TIMESTAMPTZ NOT NULL
+                 )',
+                env_schema
+              );
+
+              EXECUTE format(
+                'CREATE TABLE IF NOT EXISTS %I.event_store (
+                   id UUID PRIMARY KEY,
+                   workflow_id VARCHAR NOT NULL,
+                   execution_id VARCHAR NOT NULL,
+                   created_at TIMESTAMPTZ NOT NULL,
+                   event_type VARCHAR NOT NULL,
+                   organization_id UUID
+                 )',
+                env_schema
+              );
+
+              org_id := gen_random_uuid();
+              exec_id := env_schema || '-docker-exec-001';
+
+              EXECUTE format(
+                'INSERT INTO %I.organization (id, contact_email, name, platform_role, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, NOW() - INTERVAL ''1 day'', NOW())',
+                env_schema
+              ) USING org_id, env_schema || '@example.gouv.fr', 'Org ' || env_schema, 'standard';
+
+              EXECUTE format(
+                'INSERT INTO %I.event_store (id, workflow_id, execution_id, created_at, event_type, organization_id)
+                 VALUES
+                   (gen_random_uuid(), ''wf-ci'', $1, NOW() - INTERVAL ''10 minutes'', ''WorkflowExecutionStarted'', $2),
+                   (gen_random_uuid(), ''wf-ci'', $1, NOW() - INTERVAL ''5 minutes'', ''WorkflowExecutionCompleted'', $2)',
+                env_schema
+              ) USING exec_id, org_id;
+            END LOOP;
+          END $$;
+          SQL
+
+      - name: Run hardened read-only entrypoint integration test
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --network=host \
+            --read-only \
+            --tmpfs /tmp:rw,size=64m \
+            --user 10001:10001 \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges \
+            -e DBT_TARGET=prod \
+            -e DBT_HOST=127.0.0.1 \
+            -e DBT_PORT=5432 \
+            -e DBT_DBNAME=document_ia \
+            -e DBT_USER=document_ia \
+            -e DBT_PASSWORD=document_ia \
+            -e DBT_SCHEMA=dbt_prod \
+            -e DBT_SSLMODE=disable \
+            -e DBT_THREADS=4 \
+            -e DBT_FRESHNESS_CHECK_ENABLED=true \
+            -e LOKI_LOGGING_ENABLED=false \
+            docia-dbt:ci-test

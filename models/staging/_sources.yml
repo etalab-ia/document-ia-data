@@ -44,6 +44,15 @@ sources:
 
       - name: event_store
         description: Journal d'événements de workflows (réplique anonymisée).
+        config:
+          loaded_at_field: created_at
+          freshness:
+            warn_after:
+              count: "{{ (env_var('DBT_FRESHNESS_MAX_AGE_HOURS', '24') or '24') | int }}"
+              period: hour
+            error_after:
+              count: "{{ ((env_var('DBT_FRESHNESS_MAX_AGE_HOURS', '24') or '24') | int) + 12 }}"
+              period: hour
         columns:
           - name: id
             description: Identifiant unique de l'événement.
@@ -89,6 +98,12 @@ sources:
 
       - name: event_store
         description: Journal d'événements de workflows (réplique anonymisée).
+        config:
+          loaded_at_field: created_at
+          freshness:
+            warn_after:
+              count: "{{ (env_var('DBT_FRESHNESS_MAX_AGE_HOURS', '24') or '24') | int }}"
+              period: hour
         columns:
           - name: id
             description: Identifiant unique de l'événement.
@@ -131,6 +146,12 @@ sources:
 
       - name: event_store
         description: Journal d'événements de workflows (réplique anonymisée).
+        config:
+          loaded_at_field: created_at
+          freshness:
+            warn_after:
+              count: "{{ (env_var('DBT_FRESHNESS_MAX_AGE_HOURS', '24') or '24') | int }}"
+              period: hour
         columns:
           - name: id
             description: Identifiant unique de l'événement.

@@ -1,0 +1,138 @@
+name: CD - Build and Push docia-dbt
+
+on:
+  release:
+    types: [released]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Explicit SemVer image tag (e.g. v0.1.0). 'latest' is forbidden."
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-push:
+    name: Build, smoke-test & push docia-dbt
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Resolve and validate SemVer tag
+        id: tag
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::Manual CD push is only allowed from main branch (got ${GITHUB_REF})."
+            exit 1
+          fi
+
+          if [ "${EVENT_NAME}" = "release" ]; then
+            TAG="${RELEASE_TAG}"
+          else
+            TAG="${INPUT_TAG}"
+          fi
+
+          if [ -z "${TAG}" ] || [ "${TAG}" = "latest" ]; then
+            echo "::error::Tag must be an explicit SemVer tag (e.g. v0.1.0); 'latest' is forbidden."
+            exit 1
+          fi
+
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error::Invalid tag '${TAG}'. Expected SemVer format ^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$"
+            exit 1
+          fi
+
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Validated image tag: ${TAG}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build local linux/amd64 image for smoke test
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: docia-dbt:smoke-test
+
+      - name: Run hardened read-only smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --read-only \
+            --tmpfs /tmp:rw,size=64m \
+            --user 10001:10001 \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges \
+            --entrypoint /bin/sh \
+            docia-dbt:smoke-test -c '
+              set -eu
+              test -d /app/dbt_packages/dbt_utils
+              if command -v git >/dev/null 2>&1; then
+                echo "ERROR: git must not be present in runtime image" >&2
+                exit 1
+              fi
+              if command -v pip >/dev/null 2>&1 || command -v pip3 >/dev/null 2>&1; then
+                echo "ERROR: pip must not be present in runtime image" >&2
+                exit 1
+              fi
+              if python -m pip --version >/dev/null 2>&1; then
+                echo "ERROR: pip module must not be importable in runtime image" >&2
+                exit 1
+              fi
+              if python -c "import ensurepip" >/dev/null 2>&1; then
+                echo "ERROR: ensurepip module must not be importable in runtime image" >&2
+                exit 1
+              fi
+              mkdir -p /tmp/.dbt /tmp/dbt-target /tmp/dbt-logs
+              ln -sf /app/profiles.yml /tmp/.dbt/profiles.yml
+              dbt --version
+              dbt parse \
+                --target prod \
+                --profiles-dir /tmp/.dbt \
+                --project-dir /app \
+                --target-path /tmp/dbt-target \
+                --log-path /tmp/dbt-logs
+            '
+
+      - name: Validate Scaleway registry configuration
+        shell: bash
+        env:
+          SCW_REGISTRY_ENDPOINT: ${{ vars.SCW_REGISTRY_ENDPOINT }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SCW_REGISTRY_ENDPOINT}" ]; then
+            echo "::error::Repository variable SCW_REGISTRY_ENDPOINT must be set."
+            exit 1
+          fi
+
+      - name: Login to Scaleway Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ vars.SCW_REGISTRY_ENDPOINT }}
+          username: nologin
+          password: ${{ secrets.SCW_REGISTRY_SECRET_KEY }}
+
+      - name: Tag and push validated linux/amd64 image to Scaleway Container Registry
+        shell: bash
+        env:
+          SCW_REGISTRY_ENDPOINT: ${{ vars.SCW_REGISTRY_ENDPOINT }}
+          IMAGE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          REGISTRY="${SCW_REGISTRY_ENDPOINT%/}"
+          TARGET_IMAGE="${REGISTRY}/docia-dbt:${IMAGE_TAG}"
+          docker tag docia-dbt:smoke-test "${TARGET_IMAGE}"
+          docker push "${TARGET_IMAGE}"
