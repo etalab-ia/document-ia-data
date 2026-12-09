@@ -88,6 +88,10 @@ jobs:
                 echo "ERROR: pip must not be present in runtime image" >&2
                 exit 1
               fi
+              if command -v uv >/dev/null 2>&1 || command -v uvx >/dev/null 2>&1; then
+                echo "ERROR: uv must not be present in runtime image" >&2
+                exit 1
+              fi
               if python -m pip --version >/dev/null 2>&1; then
                 echo "ERROR: pip module must not be importable in runtime image" >&2
                 exit 1

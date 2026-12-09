@@ -49,17 +49,17 @@ The Kubernetes CronJob `dbt-transform` deployed in the `docia-dbt` namespace enf
 
 ```mermaid
 flowchart LR
-    subgraph Builder["Stage 1: builder (python:3.12-slim)"]
-        B1["python -m venv /opt/venv"]
-        B2["pip install -r requirements-runtime.txt"]
+    subgraph Builder["Stage 1: builder (python:3.12-slim + ghcr.io/astral-sh/uv:0.13.6)"]
+        B1["COPY /uv binary & pyproject.toml + uv.lock"]
+        B2["uv sync --frozen --no-dev --no-install-project --no-cache -> /opt/venv"]
         B3["dbt deps --project-dir /build"]
-        B4["Purge pip / setuptools / wheel from /opt/venv"]
+        B4["Defensive purge pip / setuptools / wheel & chmod a+rX,a-w"]
         B1 --> B2 --> B3 --> B4
     end
 
     subgraph Runtime["Stage 2: runtime (python:3.12-slim, UID 10001)"]
-        R1["Purge system pip / wheel / ensurepip"]
-        R2["COPY /opt/venv & /app/dbt_packages"]
+        R1["Purge system pip / setuptools / wheel / ensurepip"]
+        R2["COPY /opt/venv & /app/dbt_packages (no /bin/uv)"]
         R3["COPY dbt project + analyses + scripts/run_dbt.py"]
         R4["chown root:root && chmod a+rX,a-w /app /opt/venv"]
         R5["USER 10001:10001 + ENTRYPOINT run_dbt.py"]
@@ -71,13 +71,14 @@ flowchart LR
 
 ### Key Architectural Decisions
 
-1. **Multi-stage `python:3.12-slim` (instead of Nix)**:
-   - Keeps maintenance straightforward for analytics contributors (`Makefile` + `venv` + `requirements.txt`) while supporting `dbt-core~=1.12.0` and `dbt-postgres~=1.11.0` directly.
-   - Runtime dependencies are isolated in `requirements-runtime.txt`; dev/CI tools (`sqlfluff`, `pytest`, `ruff`) stay in `requirements.txt` (`-r requirements-runtime.txt`) and are never installed in the container image.
+1. **Multi-stage `python:3.12-slim` + locked `uv` dependencies (`pyproject.toml` / `uv.lock`)**:
+   - Keeps maintenance straightforward for analytics contributors (`Makefile` + `uv sync --frozen` / `uv run --frozen`) while guaranteeing deterministic, lockfile-pinned builds for `dbt-core~=1.12.0` and `dbt-postgres~=1.11.0` with a supply-chain cooldown (`exclude-newer = "1 week"` in `[tool.uv]`).
+   - Runtime dependencies live in `[project.dependencies]`; dev/CI tools (`pytest`, `ruff` in `python-dev`; `sqlfluff`, `sqlfluff-templater-dbt` in `dev`) are excluded from the container image via `uv sync --frozen --no-dev --no-install-project --no-cache`.
+   - `UV_PYTHON_DOWNLOADS=never` ensures `/opt/venv` binds to the container's `/usr/local/bin/python3` so symlinks remain valid when copied to the `runtime` stage.
 2. **Offline-ready `dbt_packages/` at build time**:
    - `dbt deps` runs in the `builder` stage using `package-lock.yml` (`dbt-labs/dbt_utils` 1.4.1) and the resulting `/build/dbt_packages` directory is copied into `/app/dbt_packages`. Zero external network calls occur for package installation at runtime.
-3. **Zero `git` and zero `pip` in the runtime image**:
-   - `git` is never installed, and `pip` / `setuptools` / `wheel` / `ensurepip` are stripped from both `/opt/venv` and `/usr/local` to minimize CVE surface and prevent runtime package tampering.
+3. **Zero `git`, zero `pip`, and zero `uv` in the runtime image**:
+   - `git` is never installed, `uv` is only copied into the `builder` stage (from the multi-arch OCI digest-pinned `ghcr.io/astral-sh/uv:0.13.6@sha256:af22a52f...`), and `pip` / `setuptools` / `wheel` / `ensurepip` are stripped from both `/opt/venv` and `/usr/local` to minimize CVE surface and prevent runtime package tampering.
 4. **Read-only `/app` & writable `/tmp/.dbt` symlink**:
    - `/app` and `/opt/venv` are owned by `root:root` with `a+rX,a-w`.
    - Because `dbt-core` may attempt to write `.user.yml` inside `DBT_PROFILES_DIR`, `scripts/run_dbt.py` creates `/tmp/.dbt`, symlinks `/tmp/.dbt/profiles.yml -> /app/profiles.yml` (falling back to file copy if needed), and passes `--profiles-dir /tmp/.dbt`, `--target-path /tmp/dbt-target`, and `--log-path /tmp/dbt-logs` to all dbt commands.
@@ -153,9 +154,9 @@ sequenceDiagram
 
 ### Continuous Integration (`.github/workflows/ci.yml`)
 Triggered on `pull_request` and `push` to `main`. Runs entirely against ephemeral GitHub-hosted services (never touches the private Scaleway VPC):
-1. **`python` job**: `ruff check scripts/ tests_py/` and `pytest tests_py/`.
-2. **`dbt` job**: ephemeral `postgres:16` service container → `dbt deps`, `dbt debug`, `sqlfluff lint models/`, sample seed of `data_{prod,staging,sandbox}.{organization,event_store}`, `dbt source freshness`, `dbt build --fail-fast`.
-3. **`docker-smoke` job**: builds `linux/amd64` image and executes the hardened read-only smoke test (`--read-only --tmpfs /tmp:rw,size=64m --user 10001:10001 --cap-drop=ALL --security-opt=no-new-privileges`) verifying `dbt_utils`, absence of `git` and `pip`, `dbt --version`, and `dbt parse --target prod`.
+1. **`python` job**: `astral-sh/setup-uv` (SHA-pinned) + `uv sync --frozen --only-group python-dev` → `uv run --no-sync ruff check scripts/ tests_py/` and `uv run --no-sync pytest tests_py/`.
+2. **`dbt` job**: `astral-sh/setup-uv` + `uv sync --frozen` against ephemeral `postgres:16` → `dbt deps`, `dbt debug`, `sqlfluff lint models/`, sample seed of `data_{prod,staging,sandbox}.{organization,event_store}` (including shared org/execution IDs and an orphan sandbox event), `dbt source freshness`, `dbt build --fail-fast`.
+3. **`docker-smoke` job**: builds `linux/amd64` image and executes the hardened read-only smoke test (`--read-only --tmpfs /tmp:rw,size=64m --user 10001:10001 --cap-drop=ALL --security-opt=no-new-privileges`) verifying `dbt_utils`, absence of `git`, `pip`, `ensurepip`, and `uv`/`uvx`, `dbt --version`, `dbt parse --target prod`, plus an end-to-end entrypoint run against seeded `postgres:16`.
 
 ### Continuous Delivery (`.github/workflows/cd.yml`)
 Triggered on GitHub `release` (`released`) or manual `workflow_dispatch` (with explicit `tag` input):
