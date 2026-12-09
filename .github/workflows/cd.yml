@@ -17,6 +17,13 @@ jobs:
   build-and-push:
     name: Build, smoke-test & push docia-dbt
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      image_ref: ${{ steps.push.outputs.image_ref }}
+      digest: ${{ steps.push.outputs.digest }}
+      pinned_ref: ${{ steps.push.outputs.pinned_ref }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -130,6 +137,7 @@ jobs:
           password: ${{ secrets.SCW_REGISTRY_SECRET_KEY }}
 
       - name: Tag and push validated linux/amd64 image to Scaleway Container Registry
+        id: push
         shell: bash
         env:
           SCW_REGISTRY_ENDPOINT: ${{ vars.SCW_REGISTRY_ENDPOINT }}
@@ -140,3 +148,87 @@ jobs:
           TARGET_IMAGE="${REGISTRY}/docia-dbt:${IMAGE_TAG}"
           docker tag docia-dbt:smoke-test "${TARGET_IMAGE}"
           docker push "${TARGET_IMAGE}"
+
+          REPO_PREFIX="${REGISTRY}/docia-dbt@"
+          MATCHING_REPO_DIGEST="$(
+            docker inspect --format='{{range .RepoDigests}}{{println .}}{{end}}' "${TARGET_IMAGE}" \
+              | awk -v prefix="${REPO_PREFIX}sha256:" 'index($0, prefix) == 1 { print $0; exit }'
+          )"
+          IMAGE_DIGEST="${MATCHING_REPO_DIGEST#"${REPO_PREFIX}"}"
+
+          if [[ ! "${IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Failed to extract a valid SHA256 digest for ${TARGET_IMAGE} (got '${IMAGE_DIGEST}')."
+            exit 1
+          fi
+
+          PINNED_REF="${TARGET_IMAGE}@${IMAGE_DIGEST}"
+
+          {
+            echo "image_ref=${TARGET_IMAGE}"
+            echo "digest=${IMAGE_DIGEST}"
+            echo "pinned_ref=${PINNED_REF}"
+          } >> "${GITHUB_OUTPUT}"
+
+          {
+            echo "## Container Image (Scaleway Registry)"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| **Tag** | \`${IMAGE_TAG}\` |"
+            echo "| **Digest (SHA256)** | \`${IMAGE_DIGEST}\` |"
+            echo "| **Image (tagged)** | \`${TARGET_IMAGE}\` |"
+            echo "| **Image (pinned)** | \`${PINNED_REF}\` |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          echo "Pushed image: ${PINNED_REF}"
+
+  update-release:
+    name: Update GitHub Release with image digest
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Update GitHub Release notes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          IMAGE_TAG: ${{ needs.build-and-push.outputs.tag }}
+          IMAGE_REF: ${{ needs.build-and-push.outputs.image_ref }}
+          IMAGE_DIGEST: ${{ needs.build-and-push.outputs.digest }}
+          PINNED_REF: ${{ needs.build-and-push.outputs.pinned_ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          CURRENT_NOTES_FILE="$(mktemp)"
+          UPDATED_NOTES_FILE="$(mktemp)"
+          GH_ERR_FILE="$(mktemp)"
+          cleanup() {
+            rm -f "${CURRENT_NOTES_FILE}" "${UPDATED_NOTES_FILE}" "${GH_ERR_FILE}"
+          }
+          trap cleanup EXIT
+
+          if ! gh release view "${IMAGE_TAG}" --json body -q .body > "${CURRENT_NOTES_FILE}" 2> "${GH_ERR_FILE}"; then
+            if [ "${EVENT_NAME}" = "workflow_dispatch" ] && grep -qiE "release not found|HTTP 404" "${GH_ERR_FILE}"; then
+              echo "::notice::No GitHub Release found for tag '${IMAGE_TAG}' on workflow_dispatch; skipping release notes update."
+              exit 0
+            fi
+            cat "${GH_ERR_FILE}" >&2
+            echo "::error::Failed to fetch GitHub Release for tag '${IMAGE_TAG}'."
+            exit 1
+          fi
+
+          python3 scripts/update_release_notes.py \
+            --input "${CURRENT_NOTES_FILE}" \
+            --output "${UPDATED_NOTES_FILE}" \
+            --tag "${IMAGE_TAG}" \
+            --digest "${IMAGE_DIGEST}" \
+            --image-ref "${IMAGE_REF}" \
+            --pinned-ref "${PINNED_REF}"
+
+          gh release edit "${IMAGE_TAG}" --notes-file "${UPDATED_NOTES_FILE}"
+          echo "Updated GitHub Release '${IMAGE_TAG}' with image digest ${IMAGE_DIGEST}."

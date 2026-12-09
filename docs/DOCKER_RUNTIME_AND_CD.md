@@ -159,13 +159,18 @@ Triggered on `pull_request` and `push` to `main`. Runs entirely against ephemera
 3. **`docker-smoke` job**: builds `linux/amd64` image and executes the hardened read-only smoke test (`--read-only --tmpfs /tmp:rw,size=64m --user 10001:10001 --cap-drop=ALL --security-opt=no-new-privileges`) verifying `dbt_utils`, absence of `git`, `pip`, `ensurepip`, and `uv`/`uvx`, `dbt --version`, `dbt parse --target prod`, plus an end-to-end entrypoint run against seeded `postgres:16`.
 
 ### Continuous Delivery (`.github/workflows/cd.yml`)
-Triggered on GitHub `release` (`released`) or manual `workflow_dispatch` (with explicit `tag` input):
-1. **Strict SemVer validation**: matches `^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$` and explicitly rejects `latest`.
-2. **Build & hardened smoke test** (`linux/amd64`, `--read-only`, UID `10001`, `--cap-drop=ALL`, `no-new-privileges`).
-3. **Scaleway Container Registry push**:
-   - Repository Variable: `SCW_REGISTRY_ENDPOINT` (`rg.fr-par.scw.cloud/registry-documentia-shared`)
-   - Repository Secret: `SCW_REGISTRY_SECRET_KEY` (IAM application `ci-registry-documentia-shared`, username `nologin`)
-   - Pushes `${SCW_REGISTRY_ENDPOINT}/docia-dbt:${TAG}` exclusively.
+Triggered on GitHub `release` (`released`) or manual `workflow_dispatch` (from `main` with explicit `tag` input). The workflow splits privileges across two jobs:
+1. **`build-and-push` job (`permissions: contents: read`)**:
+   - **Strict SemVer validation**: matches `^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$` and explicitly rejects `latest`.
+   - **Build & hardened smoke test** (`linux/amd64`, `--read-only`, UID `10001`, `--cap-drop=ALL`, `no-new-privileges`).
+   - **Scaleway Container Registry push & digest extraction**:
+     - Repository Variable: `SCW_REGISTRY_ENDPOINT` (`rg.fr-par.scw.cloud/registry-documentia-shared`)
+     - Repository Secret: `SCW_REGISTRY_SECRET_KEY` (IAM application `ci-registry-documentia-shared`, username `nologin`)
+     - Pushes `${SCW_REGISTRY_ENDPOINT}/docia-dbt:${TAG}` exclusively, extracts the registry digest from `docker inspect` (`RepoDigests`), validates `^sha256:[0-9a-f]{64}$`, writes a summary table to `$GITHUB_STEP_SUMMARY`, and exports `tag`, `image_ref`, `digest`, and `pinned_ref` (`<image_ref>@<digest>`) as job outputs.
+2. **`update-release` job (`needs: build-and-push`, `permissions: contents: write`, zero registry secret access)**:
+   - Fetches the existing GitHub Release body for `${TAG}` via `gh release view`. On `workflow_dispatch`, if no GitHub Release exists for that tag (`release not found` / `HTTP 404`), the job logs a notice and exits cleanly (`0`); on `release` events, any fetch error fails the job.
+   - Runs `scripts/update_release_notes.py` (pure Python 3.12 stdlib) to idempotently insert or replace a Markdown metadata table delimited by `<!-- docia-dbt-image:start -->` / `<!-- docia-dbt-image:end -->` containing the **Tag**, **Digest (SHA256)**, **Image (tagged)**, and **Image (pinned)** references.
+   - Updates the GitHub Release via `gh release edit --notes-file` without interpolating untrusted values into shell commands.
 
 ---
 
