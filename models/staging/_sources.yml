@@ -85,6 +85,8 @@ sources:
                   arguments:
                     to: source('data_prod', 'organization')
                     field: id
+                  config:
+                    severity: warn
 
   - name: data_staging
     description: >
@@ -133,6 +135,8 @@ sources:
                   arguments:
                     to: source('data_staging', 'organization')
                     field: id
+                  config:
+                    severity: warn
 
   - name: data_sandbox
     description: >
@@ -181,3 +185,5 @@ sources:
                   arguments:
                     to: source('data_sandbox', 'organization')
                     field: id
+                  config:
+                    severity: warn

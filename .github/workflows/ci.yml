@@ -96,7 +96,10 @@ jobs:
           DECLARE
             env_schema TEXT;
             org_id UUID;
+            shared_org_id UUID := 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'::UUID;
+            orphan_org_id UUID := '99999999-9999-9999-9999-999999999999'::UUID;
             exec_id TEXT;
+            shared_exec_id TEXT := 'shared-exec-001';
           BEGIN
             FOREACH env_schema IN ARRAY ARRAY['data_prod', 'data_staging', 'data_sandbox'] LOOP
               EXECUTE format('CREATE SCHEMA IF NOT EXISTS %I', env_schema);
@@ -125,8 +128,15 @@ jobs:
                 env_schema
               );
 
-              org_id := gen_random_uuid();
-              exec_id := env_schema || '-exec-001';
+              -- Reuse the same organization UUID and execution_id in staging and sandbox
+              -- to exercise composite (env, id) and (env, execution_id) uniqueness
+              IF env_schema IN ('data_staging', 'data_sandbox') THEN
+                org_id := shared_org_id;
+                exec_id := shared_exec_id;
+              ELSE
+                org_id := gen_random_uuid();
+                exec_id := env_schema || '-exec-001';
+              END IF;
 
               EXECUTE format(
                 'INSERT INTO %I.organization (id, contact_email, name, platform_role, created_at, updated_at)
@@ -142,6 +152,12 @@ jobs:
                 env_schema
               ) USING exec_id, org_id;
             END LOOP;
+
+            -- Insert an orphan event in data_sandbox (missing organization) to verify relationships severity=warn
+            INSERT INTO data_sandbox.event_store (id, workflow_id, execution_id, created_at, event_type, organization_id)
+            VALUES
+              (gen_random_uuid(), 'wf-ci', 'data_sandbox-exec-orphan', NOW() - INTERVAL '8 minutes', 'WorkflowExecutionStarted', orphan_org_id),
+              (gen_random_uuid(), 'wf-ci', 'data_sandbox-exec-orphan', NOW() - INTERVAL '3 minutes', 'WorkflowExecutionCompleted', orphan_org_id);
           END $$;
           SQL
 
@@ -233,7 +249,10 @@ jobs:
           DECLARE
             env_schema TEXT;
             org_id UUID;
+            shared_org_id UUID := 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'::UUID;
+            orphan_org_id UUID := '99999999-9999-9999-9999-999999999999'::UUID;
             exec_id TEXT;
+            shared_exec_id TEXT := 'shared-exec-001';
           BEGIN
             FOREACH env_schema IN ARRAY ARRAY['data_prod', 'data_staging', 'data_sandbox'] LOOP
               EXECUTE format('CREATE SCHEMA IF NOT EXISTS %I', env_schema);
@@ -262,8 +281,15 @@ jobs:
                 env_schema
               );
 
-              org_id := gen_random_uuid();
-              exec_id := env_schema || '-docker-exec-001';
+              -- Reuse the same organization UUID and execution_id in staging and sandbox
+              -- to exercise composite (env, id) and (env, execution_id) uniqueness
+              IF env_schema IN ('data_staging', 'data_sandbox') THEN
+                org_id := shared_org_id;
+                exec_id := shared_exec_id;
+              ELSE
+                org_id := gen_random_uuid();
+                exec_id := env_schema || '-docker-exec-001';
+              END IF;
 
               EXECUTE format(
                 'INSERT INTO %I.organization (id, contact_email, name, platform_role, created_at, updated_at)
@@ -279,6 +305,12 @@ jobs:
                 env_schema
               ) USING exec_id, org_id;
             END LOOP;
+
+            -- Insert an orphan event in data_sandbox (missing organization) to verify relationships severity=warn
+            INSERT INTO data_sandbox.event_store (id, workflow_id, execution_id, created_at, event_type, organization_id)
+            VALUES
+              (gen_random_uuid(), 'wf-ci', 'data_sandbox-exec-orphan', NOW() - INTERVAL '8 minutes', 'WorkflowExecutionStarted', orphan_org_id),
+              (gen_random_uuid(), 'wf-ci', 'data_sandbox-exec-orphan', NOW() - INTERVAL '3 minutes', 'WorkflowExecutionCompleted', orphan_org_id);
           END $$;
           SQL
 

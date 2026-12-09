@@ -10,7 +10,6 @@ models:
         description: Identifiant de l'organisation dans son environnement source.
         tests:
           - not_null
-          - unique
       - name: contact_email
         description: Email de contact
         tests:
@@ -38,6 +37,12 @@ models:
           - accepted_values:
               arguments:
                 values: ['prod', 'staging', 'sandbox']
+    tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns:
+              - env
+              - id
 
   - name: core_executions
     description: >
@@ -57,7 +62,6 @@ models:
         description: Identifiant de l'exécution dans son environnement source.
         tests:
           - not_null
-          - unique
       - name: workflow_id
         description: Identifiant du workflow exécuté.
         tests:
@@ -85,3 +89,9 @@ models:
         description: Durée totale de l'exécution en secondes (ended_at - started_at).
         tests:
           - not_null
+    tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns:
+              - env
+              - execution_id

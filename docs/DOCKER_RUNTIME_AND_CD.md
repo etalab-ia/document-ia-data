@@ -145,7 +145,7 @@ sequenceDiagram
   - `data_prod.event_store`: `loaded_at_field: created_at`, `warn_after` = `DBT_FRESHNESS_MAX_AGE_HOURS` (default `24h`), `error_after` = `DBT_FRESHNESS_MAX_AGE_HOURS + 12` (default `36h`).
   - `data_staging.event_store` and `data_sandbox.event_store`: `warn_after` only (no `error_after`), so low-traffic staging/sandbox periods never block `dbt_prod`.
 - **ADR-009 catch-up policy**: when `dbt source freshness` exits non-zero, `scripts/run_dbt.py` logs a `WARNING` event to stdout and Loki and exits with code `0`, allowing automatic catch-up on the next scheduled run (`J+1`).
-- **Known follow-up**: existing source `relationships` tests and single-column `unique` tests on `core_*` models are tracked separately in [etalab-ia/document-ia-data#1](https://github.com/etalab-ia/document-ia-data/issues/1).
+- **Data & unit test resilience (#1)**: source `relationships` tests on `event_store.organization_id` use `severity: warn` (consistent with the `LEFT JOIN` in `core_executions`), `core_organizations` and `core_executions` enforce composite keys `(env, id)` / `(env, execution_id)` via `dbt_utils.unique_combination_of_columns`, and native dbt 1.12 `unit_tests:` validate SQL transformations on every `dbt build`.
 
 ---
 

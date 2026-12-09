@@ -14,8 +14,8 @@ Exception : `stg_*_event_store` surcharge en `incremental` (`delete+insert` sur
 (variable `dev_event_store_lookback_months`, défaut 1).
 
 Tous les modèles matérialisés sont créés dans le schéma `DBT_SCHEMA` de
-l'add-on PostgreSQL Scalingo : `dbt_dev` en cible `dev` (dbt lancé en local via
-le tunnel, rôle `dbt_dev`), `dbt_prod` en cible `prod` (rôle `dbt_prod`).
+Scaleway Managed PostgreSQL 16 (`docia_analytics`, rôle `dbt`) : `dbt_dev` en
+cible `dev`, `dbt_prod` en cible `prod`.
 
 ## Modèles actuels
 
@@ -29,6 +29,28 @@ le tunnel, rôle `dbt_dev`), `dbt_prod` en cible `prod` (rôle `dbt_prod`).
 
 Les sources landing sont déclarées dans `_sources.yml` : `organization` et
 `event_store` dans `data_prod`, `data_staging` et `data_sandbox`.
+
+## Tests et qualité
+
+- **Clés composites en couche `core`** : `core_organizations` et `core_executions`
+  valident l'unicité sur leurs clés métier composites `(env, id)` et
+  `(env, execution_id)` via `dbt_utils.unique_combination_of_columns` (un même
+  UUID ou `execution_id` peut légitimement exister dans deux environnements).
+- **Intégrité référentielle non bloquante (`relationships`)** : sur les sources
+  `data_*.event_store.organization_id`, le test `relationships` vers `organization.id`
+  est configuré en `severity: warn`. Un événement orphelin émet un avertissement
+  sans bloquer `dbt build --fail-fast`, en cohérence avec le `LEFT JOIN` de
+  `core_executions` et la nullabilité de `organization_id` dans `analytics_daily_executions`.
+- **Tests unitaires dbt natifs (`unit_tests:`)** : la logique métier de
+  `core_organizations`, `core_executions` et `analytics_daily_executions` est
+  couverte par des tests unitaires dans `models/core/_core_unit_tests.yml` et
+  `models/analytics/_analytics_unit_tests.yml`. Ils s'exécutent automatiquement
+  lors de `dbt build` ou isolément (une fois les modèles amont créés via
+  `dbt build` ou `dbt run --empty`) :
+
+```bash
+dbt test --select test_type:unit
+```
 
 ## Conventions
 
